@@ -17,9 +17,16 @@
     /// The `bgeSmallEnglish`, `allMiniLM`, and `nomicEmbedText` presets agree to a cosine similarity
     /// of at least 0.99999.
     /// `qwen3Embedding(task:)` is quantized to 4 bits, and it describes its own agreement.
-    /// `MLXEmbedders` can load other architectures,
-    /// but this engine pools their hidden states itself,
-    /// and those results haven't been checked against a reference.
+    /// `MLXEmbedders` can load other models,
+    /// but their results haven't been checked against a reference.
+    ///
+    /// The pooling method comes from the model's `1_Pooling/config.json`,
+    /// or from its architecture:
+    /// Qwen3 uses the last token,
+    /// and EmbeddingGemma and EmbeddingGemma 2 pool and project each text themselves.
+    /// If neither gives a method that this engine applies,
+    /// each embedding throws ``EmbeddingError/Kind/unavailable``,
+    /// because a vector from the wrong method looks like a right one.
     ///
     /// Use a preset, such as ``bgeSmallEnglish``,
     /// to get the dimension and prefixes of a known model:
@@ -434,7 +441,7 @@
                 model: modelId,
                 revision: revision,
                 dimension: dimension,
-                settings: [prefixes.query, prefixes.document, String(maximumTokenCount), "pool-v2"]
+                settings: [prefixes.query, prefixes.document, String(maximumTokenCount), "pool-v3"]
             )
             // A local version is part of the key,
             // so that a new version of a directory loads its new files,
@@ -536,7 +543,8 @@
         /// Downloads and loads the model, and checks its ``dimension``.
         ///
         /// - Throws: ``EmbeddingError/Kind/dimensionMismatch``
-        ///   if the model produces vectors of another size than ``dimension``.
+        ///   if the model produces vectors of another size than ``dimension``,
+        ///   or ``EmbeddingError/Kind/unavailable`` if the model's pooling method is unknown.
         public func prewarm() async throws {
             _ = try await embed(["dimension check"], for: .document)
         }
@@ -576,6 +584,9 @@
         /// Returns a vector for each text, and loads the model if it isn't loaded.
         ///
         /// A batch larger than ``maximumBatchSize`` runs in several groups, one after another.
+        ///
+        /// - Throws: ``EmbeddingError/Kind/unavailable`` if the model's pooling method is unknown,
+        ///   another ``EmbeddingError``, or an error from loading the model.
         public func embed(_ texts: [String], for purpose: EmbeddingPurpose) async throws -> [[Float]] {
             try Vectors.validate(texts)
             guard !texts.isEmpty else { return [] }
@@ -587,8 +598,9 @@
                     try Task.checkCancellation()
                     let inputs = batch.map { prefixes.apply(to: $0, for: purpose) }
                     let limit = maximumTokenCount
+                    let prefix = prefixes[purpose]
                     let batchVectors = try await container.perform { context in
-                        try Self.run(inputs, maximumTokenCount: limit, context: context)
+                        try Self.run(inputs, prefix: prefix, maximumTokenCount: limit, context: context)
                     }
                     vectors += try Vectors.normalized(
                         batchVectors,
@@ -644,15 +656,39 @@
         }
 
         /// Tokenizes, pads, and runs one batch, and pools the hidden states.
-        private static func run(
+        ///
+        /// - Parameters:
+        ///   - inputs: The texts, each with `prefix` before it.
+        ///   - prefix: The prefix, which some models leave out of the pooling.
+        static func run(
             _ inputs: [String],
+            prefix: String = "",
             maximumTokenCount: Int,
             context: EmbedderModelContext
         ) throws -> [[Float]] {
             let tokenizer = context.tokenizer
-            let strategy = context.pooling.strategy
+            let usesPooledOutput = poolsText(context.model)
+            // A model that pools each text itself doesn't need a file that can be read.
+            let file = usesPooledOutput ? try? poolingFile(for: context) : try poolingFile(for: context)
+            let strategy = usesPooledOutput ? .none : try file?.strategy() ?? context.pooling.strategy
             let limit = min(maximumTokenCount, context.model.maxPositionEmbeddings ?? .max)
             let tokens = tokenIDs(inputs, limit: limit, tokenizer: tokenizer)
+            var excludedCount = 0
+            if file?.includesPrompt == false, !prefix.isEmpty {
+                guard !usesPooledOutput else {
+                    throw EmbeddingError.unavailable(
+                        "The model's 1_Pooling/config.json leaves the prompt out of the pooling, "
+                            + "and this model pools the whole text itself. Use the model without prefixes."
+                    )
+                }
+                excludedCount = try promptTokenCount(prefix, limit: limit, tokenizer: tokenizer)
+                guard tokens.allSatisfy({ $0.count > excludedCount }) else {
+                    throw EmbeddingError.unavailable(
+                        "The model leaves the prefix out of the pooling, "
+                            + "and the prefix fills the limit of \(limit) tokens, so no token is left to pool."
+                    )
+                }
+            }
             let length = tokens.map(\.count).max() ?? 0
             let padding = tokenizer.eosTokenId ?? 0
             var ids: [Int32] = []
@@ -673,12 +709,87 @@
                 tokenTypeIds: MLXArray.zeros(like: inputIds),
                 attentionMask: attentionMask
             )
-            guard let hidden = output.hiddenStates else {
-                throw EmbeddingError.invalidResponse("The model returned no hidden states.")
+            let pooled: MLXArray
+            if usesPooledOutput, let vectors = output.pooledOutput {
+                pooled = vectors
+            } else {
+                guard let hidden = output.hiddenStates else {
+                    throw EmbeddingError.invalidResponse("The model returned no hidden states.")
+                }
+                pooled = try pool(hidden, mask: attentionMask, strategy: strategy, excluding: excludedCount)
             }
-            let pooled = pool(hidden, mask: attentionMask, strategy: strategy)
             pooled.eval()
             return (0 ..< tokens.count).map { pooled[$0].asArray(Float.self) }
+        }
+
+        /// Returns whether the pooled output of `model` is the vector of each text.
+        ///
+        /// EmbeddingGemma and EmbeddingGemma 2 pool the hidden states
+        /// and pass the result through a projection head,
+        /// so pooling their hidden states gives other vectors.
+        /// `MLXEmbedders` also loads any other Gemma 3 model as `EmbeddingGemma`,
+        /// without a projection head if the weights have none;
+        /// such a model needs a pooling configuration, as other models do.
+        /// The pooled output of a BERT model isn't a sentence embedding.
+        private static func poolsText(_ model: any MLXEmbedders.EmbeddingModel) -> Bool {
+            switch model {
+            case is EmbeddingGemma2:
+                true
+            case let model as EmbeddingGemma:
+                model.parameters().flattened().contains { key, _ in key.hasPrefix("dense.") }
+            default:
+                false
+            }
+        }
+
+        /// Returns the number of tokens at the start of each input that belong to a prefix.
+        ///
+        /// Sentence Transformers counts the tokens of the prompt alone.
+        /// The count includes the start token, such as BERT's `[CLS]`,
+        /// and not the special token that the tokenizer puts at the end, such as `[SEP]`.
+        ///
+        /// - Throws: ``EmbeddingError/Kind/unavailable``
+        ///   if the tokens don't show which of them the tokenizer added.
+        static func promptTokenCount(
+            _ prefix: String,
+            limit: Int,
+            tokenizer: any MLXLMCommon.Tokenizer
+        ) throws(EmbeddingError) -> Int {
+            let plain = tokenizer.encode(text: prefix, addSpecialTokens: false)
+            let all = tokenizer.encode(text: prefix, addSpecialTokens: true)
+            guard !plain.isEmpty,
+                let start = (0 ... max(all.count - plain.count, 0)).first(where: {
+                    all.dropFirst($0).starts(with: plain)
+                })
+            else {
+                throw .unavailable(
+                    "The model leaves the prefix out of the pooling, and the prefix's tokens can't be counted."
+                )
+            }
+            let hasFinalToken = all.count > start + plain.count
+            return min(all.count, limit) - (hasFinalToken ? 1 : 0)
+        }
+
+        /// Returns the model's `1_Pooling/config.json`, or `nil` if the model doesn't have that file.
+        ///
+        /// `MLXEmbedders` ignores a file that it can't read,
+        /// such as one in the newer of the two formats that Sentence Transformers writes,
+        /// so this function reads the file itself.
+        ///
+        /// - Throws: ``EmbeddingError/Kind/unavailable`` if the file can't be read.
+        private static func poolingFile(
+            for context: EmbedderModelContext
+        ) throws(EmbeddingError) -> SentenceTransformersPooling? {
+            guard case .directory(let directory) = context.configuration.id else { return nil }
+            let file = directory.appendingPathComponent("1_Pooling/config.json")
+            guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+            do {
+                let decoder = JSONDecoder()
+                decoder.allowsJSON5 = true
+                return try decoder.decode(SentenceTransformersPooling.self, from: Data(contentsOf: file))
+            } catch {
+                throw .unavailable("The model's 1_Pooling/config.json can't be read: \(error)")
+            }
         }
 
         /// Pools hidden states of shape `[batch, length, dimension]` into `[batch, dimension]`.
@@ -687,11 +798,20 @@
         /// which applies a dense layer and `tanh` to the first token.
         /// Sentence Transformers uses the first token's hidden state,
         /// so this function does the same.
-        private static func pool(
+        ///
+        /// - Parameter excludedCount: The number of tokens at the start of each text to leave out,
+        ///   which must be less than the number of tokens in every text.
+        /// - Throws: ``EmbeddingError/Kind/unavailable`` if `strategy` doesn't name a pooling method.
+        ///   A guess would return a vector that has the right size and is wrong.
+        static func pool(
             _ hidden: MLXArray,
             mask: MLXArray,
-            strategy: Pooling.Strategy
-        ) -> MLXArray {
+            strategy: Pooling.Strategy,
+            excluding excludedCount: Int = 0
+        ) throws(EmbeddingError) -> MLXArray {
+            // Padding is at the end, so the excluded tokens are the same columns of every row.
+            let hidden = hidden[0..., excludedCount..., 0...]
+            let mask = mask[0..., excludedCount...]
             let weights = mask.asType(hidden.dtype).expandedDimensions(axes: [-1])
             switch strategy {
             case .mean:
@@ -704,8 +824,80 @@
                 let counts = sum(mask.asType(.int32), axis: -1)
                 let indices = MLX.maximum(counts - 1, 0).expandedDimensions(axes: [1, 2])
                 return takeAlong(hidden, indices, axis: 1).squeezed(axis: 1)
-            case .cls, .first, .none:
+            case .cls:
                 return hidden[0..., 0, 0...]
+            case .first:
+                // `MLXEmbedders` uses this strategy for a file that enables no mode that it knows.
+                throw .unavailable(
+                    "The model's 1_Pooling/config.json doesn't enable CLS, mean, max, or last-token pooling."
+                )
+            case .none:
+                throw .unavailable(
+                    "The model's pooling method is unknown: "
+                        + "its files have no 1_Pooling/config.json that can be read, "
+                        + "and its architecture doesn't pool each text into one vector."
+                )
+            }
+        }
+    }
+
+    /// The `1_Pooling/config.json` that Sentence Transformers writes, in either of its formats.
+    private struct SentenceTransformersPooling: Decodable {
+        /// The names of the pooling modes, as the newer format writes them.
+        let modes: [String]
+
+        /// Whether the pooling includes the tokens of the prompt, which this package calls a prefix.
+        let includesPrompt: Bool
+
+        private struct Key: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+
+        init(from decoder: any Swift.Decoder) throws {
+            let container = try decoder.container(keyedBy: Key.self)
+            includesPrompt =
+                try container.decodeIfPresent(Bool.self, forKey: Key(stringValue: "include_prompt")) ?? true
+            let mode = Key(stringValue: "pooling_mode")
+            if container.contains(mode) {
+                // The value is one name, or a list of names whose results are joined.
+                if let name = try? container.decode(String.self, forKey: mode) {
+                    modes = [name]
+                } else {
+                    modes = try container.decode([String].self, forKey: mode)
+                }
+                return
+            }
+            // The older format has one flag for each mode, such as `pooling_mode_cls_token`.
+            let prefix = "pooling_mode_"
+            let names = ["cls_token": "cls", "mean_tokens": "mean", "max_tokens": "max"]
+            let enabled = try container.allKeys
+                .filter { try $0.stringValue.hasPrefix(prefix) && container.decode(Bool.self, forKey: $0) }
+                .map { String($0.stringValue.dropFirst(prefix.count)) }
+                .map { names[$0] ?? $0 }
+                .sorted()
+            // Sentence Transformers uses the mean if a file names no mode.
+            modes = enabled.isEmpty ? ["mean"] : enabled
+        }
+
+        /// Returns the strategy that the file names.
+        ///
+        /// - Throws: ``EmbeddingError/Kind/unavailable``
+        ///   if the file names pooling that the engine doesn't apply.
+        func strategy() throws(EmbeddingError) -> Pooling.Strategy {
+            switch modes {
+            case ["cls"]: return .cls
+            case ["mean"]: return .mean
+            case ["max"]: return .max
+            case ["lasttoken"]: return .last
+            default:
+                throw .unavailable(
+                    "The model's 1_Pooling/config.json names \(modes.joined(separator: ", ")), "
+                        + "and this package applies one of cls, mean, max, or lasttoken."
+                )
             }
         }
     }
