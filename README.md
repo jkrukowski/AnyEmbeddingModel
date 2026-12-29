@@ -43,7 +43,7 @@ Add the package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/mattt/AnyEmbeddingModel.git", from: "0.1.0")
+    .package(url: "https://github.com/mattt/AnyEmbeddingModel.git", from: "0.1.1")
 ]
 ```
 
@@ -61,7 +61,7 @@ Each trait adds a feature and its dependencies:
 ```swift
 .package(
     url: "https://github.com/mattt/AnyEmbeddingModel.git",
-    from: "0.1.0",
+    from: "0.1.1",
     traits: ["MLX"]
 )
 ```
@@ -180,12 +180,12 @@ Use a repository that has it,
 or add the original model's file to a local copy and load that directory.
 
 > [!IMPORTANT]
-> Version 0.1.0 used the first token when the pooling method was unknown,
-> it ignored a pooling file in the newer format and the `include_prompt` setting,
-> and it left out EmbeddingGemma's projection head.
-> EmbeddingGemma's vectors from version 0.1.0 are wrong,
+> Versions 0.1.0 and 0.1.1 used the first token when the pooling method was unknown,
+> they ignored a pooling file in the newer format and the `include_prompt` setting,
+> and they left out EmbeddingGemma's projection head.
+> EmbeddingGemma's vectors from those versions are wrong,
 > and so are those of a model with an unknown pooling method or an ignored file,
-> unless the pooling that it used was right by chance.
+> unless the pooling that they used was right by chance.
 > Embed those texts again.
 > The four presets still produce the same vectors,
 > but the identifier of every MLX model changed,
@@ -410,6 +410,18 @@ By default, `makeDefaultTransport()` returns a `URLSession`,
 or an AsyncHTTPClient client when the `AsyncHTTPClient` trait is enabled.
 Pass `transport:` to use another `URLSession`, an `HTTPClient`,
 or your own type that conforms to `HTTPTransport`.
+The package's `URLSession` transport keeps each request and its response out of URL caches,
+also when you pass a session that has one,
+so the API key and the texts don't reach the cache's file on disk.
+AnyEmbeddingModel 0.1.0 and earlier could store them, and an update doesn't remove those entries.
+To remove them, call `URLCache.shared.removeAllCachedResponses()` once,
+and do the same with the cache of a session that you passed.
+The call returns before the entries are gone, so the app must keep running for a few seconds after it.
+A command-line tool can instead delete the complete folder
+`~/Library/Caches/<bundle identifier or process name>`,
+as larger answers are in `fsCachedData` and the key is usually in `Cache.db-wal`.
+A transport that you write and that calls `URLSession` itself must keep requests out of its URL cache,
+for example with a session whose configuration has no `urlCache`.
 A transport must not follow a redirect that changes the scheme, host, or port.
 The package's `URLSession` transport, and the AsyncHTTPClient client
 that `makeDefaultTransport()` returns, follow no such redirect:
