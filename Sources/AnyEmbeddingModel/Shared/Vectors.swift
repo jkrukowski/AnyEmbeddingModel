@@ -1,3 +1,7 @@
+#if canImport(Accelerate)
+    import Accelerate
+#endif
+
 /// Operations that every engine uses on its inputs and outputs.
 enum Vectors {
     /// Throws ``EmbeddingError/Kind/emptyText``
@@ -23,15 +27,53 @@ enum Vectors {
         guard vector.count == dimension else {
             throw .dimensionMismatch(expected: dimension, actual: vector.count)
         }
-        // Sum in Double, so that large values don't overflow before the square root.
-        var sum: Double = 0
-        for value in vector {
-            guard value.isFinite else { throw .invalidVector(index: index) }
-            sum += Double(value) * Double(value)
+        guard !vector.isEmpty else {
+            throw .invalidVector(index: index)
+        }
+        #if canImport(Accelerate)
+            let sum = vDSP.sumOfSquares(vector)
+            if sum.isNormal {
+                return vDSP.multiply(1 / sum.squareRoot(), vector)
+            }
+        #endif
+        return try normalizedInDouble(vector, index: index)
+    }
+
+    /// Use Double to avoid overflow and underflow when the Float sum of squares
+    /// isn't normal, or when Accelerate is unavailable.
+    private static func normalizedInDouble(
+        _ vector: [Float],
+        index: Int
+    ) throws(EmbeddingError) -> [Float] {
+        var squares = SIMD4<Double>.zero
+        var i = 0
+        while i <= vector.count - 4 {
+            let values = SIMD4<Double>(
+                Double(vector[i]),
+                Double(vector[i + 1]),
+                Double(vector[i + 2]),
+                Double(vector[i + 3])
+            )
+            squares += values * values
+            i += 4
+        }
+        var sum = squares.sum()
+        while i < vector.count {
+            let value = Double(vector[i])
+            sum += value * value
+            i += 1
         }
         let length = sum.squareRoot()
-        guard length.isNormal else { throw .invalidVector(index: index) }
-        return vector.map { Float(Double($0) / length) }
+        if !length.isNormal {
+            throw .invalidVector(index: index)
+        }
+        let scale = 1 / length
+        return [Float](unsafeUninitializedCapacity: vector.count) { buffer, initializedCount in
+            for i in vector.indices {
+                buffer.initializeElement(at: i, to: Float(Double(vector[i]) * scale))
+            }
+            initializedCount = vector.count
+        }
     }
 
     /// Returns each vector scaled to unit length,
