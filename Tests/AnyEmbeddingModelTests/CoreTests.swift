@@ -158,9 +158,35 @@ struct CoreTests {
         #expect(throws: EmbeddingError.invalidVector(index: 1)) {
             try Vectors.normalized([.nan, 1], dimension: 2, index: 1)
         }
+        #expect(throws: EmbeddingError.invalidVector(index: 2)) {
+            try Vectors.normalized([1, 2, .infinity, 4, 5], dimension: 5, index: 2)
+        }
+        #expect(throws: EmbeddingError.invalidVector(index: 3)) {
+            try Vectors.normalized([], dimension: 0, index: 3)
+        }
         #expect(throws: EmbeddingError.dimensionMismatch(expected: 3, actual: 2)) {
             try Vectors.normalized([1, 2], dimension: 3, index: 0)
         }
+    }
+
+    @Test("Normalization handles values whose squares overflow or underflow in Float")
+    func normalizationAtFloatExtremes() throws {
+        let component = Float(1 / Double(2).squareRoot())
+        for value in [Float.greatestFiniteMagnitude, Float.leastNonzeroMagnitude] {
+            let vector = try Vectors.normalized([value, 0, 0, 0, -value], dimension: 5, index: 0)
+            #expect(vector == [component, 0, 0, 0, -component])
+        }
+    }
+
+    @Test("Normalization handles subnormal squares whose sum is normal")
+    func normalizationOfTinyValues() throws {
+        let input = [Float](repeating: 0x1.0007p-69, count: 4096)
+        let vector = try Vectors.normalized(input, dimension: input.count, index: 0)
+        let length = vector.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
+        let expected = 1 / Float(input.count).squareRoot()
+        #expect(vector.count == input.count)
+        #expect(vector.allSatisfy { abs($0 - expected) < expected * 1e-6 })
+        #expect(abs(length - 1) < 1e-6)
     }
 
     @Test("An invalid vector's index is relative to the whole input")
