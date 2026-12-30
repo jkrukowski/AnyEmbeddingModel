@@ -180,12 +180,13 @@ struct CoreTests {
 
     @Test("Normalization handles subnormal squares whose sum is normal")
     func normalizationOfTinyValues() throws {
-        let input = [Float](repeating: 3.4e-21, count: 1024)
+        let input = [Float](repeating: 0x1.0007p-69, count: 4096)
         let vector = try Vectors.normalized(input, dimension: input.count, index: 0)
-        // Subnormal Float squares can lose precision even when their sum is normal.
-        let expected: Float = 1 / 32
+        let length = vector.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
+        let expected = 1 / Float(input.count).squareRoot()
         #expect(vector.count == input.count)
-        #expect(vector.allSatisfy { abs($0 - expected) < expected * 1e-4 })
+        #expect(vector.allSatisfy { abs($0 - expected) < expected * 1e-6 })
+        #expect(abs(length - 1) < 1e-6)
     }
 
     @Test("An invalid vector's index is relative to the whole input")

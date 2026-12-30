@@ -32,15 +32,16 @@ enum Vectors {
         }
         #if canImport(Accelerate)
             let sum = vDSP.sumOfSquares(vector)
-            if sum.isNormal {
+            // Subnormal squares can lose precision even when their sum is normal.
+            // Use Double if the mean square is below the normal Float range.
+            if sum.isFinite, sum >= Float(vector.count) * .leastNormalMagnitude {
                 return vDSP.multiply(1 / sum.squareRoot(), vector)
             }
         #endif
         return try normalizedInDouble(vector, index: index)
     }
 
-    /// Use Double to avoid overflow and underflow when the Float sum of squares
-    /// isn't normal, or when Accelerate is unavailable.
+    /// Use Double when Float risks overflow or underflow, or when Accelerate is unavailable.
     private static func normalizedInDouble(
         _ vector: [Float],
         index: Int
